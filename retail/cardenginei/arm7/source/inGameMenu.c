@@ -22,6 +22,9 @@ extern u32 valueBits;
 extern s32 mainScreen;
 extern u8 consoleModel;
 
+extern u32 cheatEngineAddr;
+extern volatile bool cheatsActive;
+
 extern vu32* volatile sharedAddr;
 // extern bool returnToMenu;
 extern int afterSwapTimer;
@@ -184,6 +187,18 @@ void inGameMenu(void) {
 					break;
 				case 0x4E414D52: // RMAN
 					restorePreManual();
+					break;
+				case 0x47544843: // CHTG (custom build: cheats on/off)
+					// In:  sharedAddr[0] = 0x10 (just ask) or 0x11 (toggle)
+					// Out: sharedAddr[0] = 0 (off), 1 (on) or 2 (no cheats loaded for this game)
+					if (*(u32*)cheatEngineAddr == 0x3E4 && *(u32*)(cheatEngineAddr+0x3E8) != 0xCF000000) {
+						if (sharedAddr[0] == 0x11) {
+							cheatsActive = !cheatsActive;
+						}
+						sharedAddr[0] = cheatsActive ? 1 : 0;
+					} else {
+						sharedAddr[0] = 2;
+					}
 					break;
 				case 0x524D4152: // RAMR
 					u32* dst = (u32*)((u32)sharedAddr[0]);

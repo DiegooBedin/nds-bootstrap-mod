@@ -100,6 +100,9 @@ extern int unlockMutex(int* addr);
 
 extern vu32* volatile cardStruct;
 extern u32 cheatEngineAddr;
+// Custom build: lets the in-game menu turn the loaded cheats on/off.
+// Starts as true so behaviour is unchanged unless the user switches it off.
+volatile bool cheatsActive = true;
 extern u32 quitFileCluster;
 extern u32 fileCluster;
 extern u32 saveCluster;
@@ -1834,7 +1837,7 @@ void myIrqHandlerVBlank(void) {
 	nocashMessage("cheat_engine_start\n");
 	#endif
 
-	if (*(u32*)cheatEngineAddr == 0x3E4 && *(u32*)(cheatEngineAddr+0x3E8) != 0xCF000000) {
+	if (cheatsActive && *(u32*)cheatEngineAddr == 0x3E4 && *(u32*)(cheatEngineAddr+0x3E8) != 0xCF000000) {
 		volatile void (*cheatEngine)() = (volatile void*)cheatEngineAddr+4;
 		(*cheatEngine)();
 	}

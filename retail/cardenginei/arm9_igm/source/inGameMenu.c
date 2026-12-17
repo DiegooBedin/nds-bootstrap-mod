@@ -465,15 +465,55 @@ static void drawCursor(u8 line) {
 	BG_MAP_RAM_SUB(15)[line * 0x20 + pos] = igmText.rtl ? '<' : '>';
 }
 
+#ifndef B4DS
+// Custom build: turn the cheats that were loaded at launch on/off from the menu.
+// 0 = off, 1 = on, 2 = no cheats loaded for this game, 3 = not supported here
+static u8 cheatsState = 3;
+
+static void cheatsCommand(bool toggle) {
+	// ARM7 answers in sharedAddr[0]. If it does not know the command
+	// (other engine variants), the value stays >= 0x10 and we show "unavailable".
+	sharedAddr[0] = toggle ? 0x11 : 0x10;
+	sharedAddr[4] = 0x47544843; // 'CHTG'
+	do {
+		while (REG_VCOUNT != 191) mySwiDelay(100);
+		while (REG_VCOUNT == 191) mySwiDelay(100);
+	} while (sharedAddr[4] == 0x47544843);
+
+	cheatsState = (sharedAddr[0] <= 2) ? (u8)sharedAddr[0] : 3;
+}
+
+static const unsigned char *cheatsLabel(void) {
+	switch(cheatsState) {
+		case 0:
+			return (const unsigned char *)"Cheats: OFF";
+		case 1:
+			return (const unsigned char *)"Cheats: ON";
+		case 2:
+			return (const unsigned char *)"Cheats: none loaded";
+		default:
+			return (const unsigned char *)"Cheats: unavailable";
+	}
+}
+#endif
+
 static void drawMainMenu(MenuItem *menuItems, int menuItemCount) {
 	clearScreen(false);
 
 	// Print labels
 	for(int i = 0; i < menuItemCount; i++) {
-		if(igmText.rtl)
-			printRight(0x1D, i, igmText.menu[menuItems[i]], FONT_WHITE, false);
+		const unsigned char *label;
+		#ifndef B4DS
+		if(menuItems[i] == MENU_CHEATS)
+			label = cheatsLabel();
 		else
-			print(2, i, igmText.menu[menuItems[i]], FONT_WHITE, false);
+		#endif
+			label = igmText.menu[menuItems[i]];
+
+		if(igmText.rtl)
+			printRight(0x1D, i, label, FONT_WHITE, false);
+		else
+			print(2, i, label, FONT_WHITE, false);
 	}
 
 	// Print info
@@ -918,7 +958,7 @@ u32 inGameMenu(s32 *mainScreen, u32 consoleModel, s32 *exceptionRegisters) {
 	// Let ARM7 know the menu loaded
 	sharedAddr[5] = 0x59444552; // 'REDY'
 
-	MenuItem menuItems[8];
+	MenuItem menuItems[9];
 	int menuItemCount = 0;
 	if(!exception)
 		menuItems[menuItemCount++] = MENU_EXIT;
@@ -929,6 +969,10 @@ u32 inGameMenu(s32 *mainScreen, u32 consoleModel, s32 *exceptionRegisters) {
 	menuItems[menuItemCount++] = MENU_RAM_DUMP;
 	if(!exception)
 		menuItems[menuItemCount++] = MENU_OPTIONS;
+	#ifndef B4DS
+	if(!exception)
+		menuItems[menuItemCount++] = MENU_CHEATS;
+	#endif
 	menuItems[menuItemCount++] = MENU_RAM_VIEWER;
 	menuItems[menuItemCount++] = MENU_QUIT;
 
@@ -947,6 +991,11 @@ u32 inGameMenu(s32 *mainScreen, u32 consoleModel, s32 *exceptionRegisters) {
 		while (REG_VCOUNT != 191) mySwiDelay(100);
 		while (REG_VCOUNT == 191) mySwiDelay(100);
 	} while(KEYS & igmText.hotkey);
+
+	#ifndef B4DS
+	if(!exception)
+		cheatsCommand(false); // Ask ARM7 if cheats are loaded, and whether they are on or off
+	#endif
 
 	u8 cursorPosition = 0;
 	while (sharedAddr[4] == 0x554E454D) {
@@ -1016,6 +1065,11 @@ u32 inGameMenu(s32 *mainScreen, u32 consoleModel, s32 *exceptionRegisters) {
 				case MENU_OPTIONS:
 					optionsMenu(mainScreen, consoleModel);
 					break;
+				#ifndef B4DS
+				case MENU_CHEATS:
+					cheatsCommand(true);
+					break;
+				#endif
 				case MENU_RAM_VIEWER:
 					ramViewer();
 					break;
