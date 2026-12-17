@@ -46,6 +46,12 @@ jobs:
 
           mkdir -p ~/artifacts
           cp nds-bootstrap.7z ~/artifacts
+      - name: Publish plain nds-bootstrap-nightly.nds (custom build)
+        if: ${{ !startsWith(github.ref, 'refs/tags') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: nds-bootstrap-nightly-nds
+          path: nds-bootstrap/nds-bootstrap-nightly.nds
       - name: Pack 7z release
         if: ${{ startsWith(github.ref, 'refs/tags') }}
         run: |
