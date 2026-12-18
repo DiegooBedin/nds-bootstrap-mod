@@ -355,24 +355,29 @@ void inGameMenu(void) {
 					sharedAddr[0] = e[idx].enabled;
 					break;
 				}
-				case 0x544E4843: { // CHNT (custom build: note/description of a cheat)
-					// In:  sharedAddr[0] = index, sharedAddr[1] = ARM9 buffer of 128 bytes
-					// Out: sharedAddr[0] = length of the note (0 if none)
+				case 0x544E4843: { // CHNT (custom build: full name and note of a cheat)
+					// In:  sharedAddr[0] = index, sharedAddr[1] = ARM9 buffer of 320 bytes
+					// Out: buffer = name (max 63 chars) + NUL at offset 0, note (max 254 chars) + NUL at offset 64
 					chlHeader* h = chlFind();
 					const u32 idx = sharedAddr[0];
 					char* out = (char*)sharedAddr[1];
-					u32 len = 0;
 					if (h && idx < h->count && ((u32)out >> 24) == 0x02) {
 						const chlEntry* e = &chlEntries(h)[idx];
+						const char* name = (const char*)((u32)h + e->nameOff);
+						u32 k = 0;
+						for (; k < 63 && name[k]; k++) {
+							out[k] = name[k];
+						}
+						out[k] = 0;
+						u32 len = 0;
 						if (e->noteOff) {
 							const char* note = (const char*)((u32)h + e->noteOff);
-							for (; len < 127 && note[len]; len++) {
-								out[len] = note[len];
+							for (; len < 254 && note[len]; len++) {
+								out[64 + len] = note[len];
 							}
 						}
-						out[len] = 0;
+						out[64 + len] = 0;
 					}
-					sharedAddr[0] = len;
 					break;
 				}
 				#endif // !TWLSDK

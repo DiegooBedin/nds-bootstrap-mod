@@ -473,7 +473,7 @@ static void drawCursor(u8 line) {
 // the commands 'CHLS' (rows of a folder), 'CHSW' (switch cheat N on/off) and 'CHNT' (note of cheat N).
 #define CHEATS_VISIBLE 16
 #define CHEATS_ROOT 0xFFFF
-#define CHEATS_KEYS (KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_A | KEY_B)
+#define CHEATS_KEYS (KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_A | KEY_B | KEY_L | KEY_R)
 
 typedef struct {
 	char name[28];
@@ -483,7 +483,10 @@ typedef struct {
 } CheatRow;
 
 static CheatRow cheatPage[CHEATS_VISIBLE] __attribute__((aligned(32)));
-static char cheatNote[128] __attribute__((aligned(32)));
+// Full name (63 chars + NUL) followed by the note (254 chars + NUL), as 'CHNT' returns them
+static char cheatInfo[320] __attribute__((aligned(32)));
+#define cheatName (cheatInfo)
+#define cheatNote (cheatInfo + 64)
 
 static void cheatsFrame(void) {
 	while (REG_VCOUNT != 191) mySwiDelay(100);
@@ -517,22 +520,28 @@ static u32 cheatsSwitch(u32 index) {
 	return sharedAddr[0];
 }
 
-static void cheatsFetchNote(u32 index) {
-	DC_FlushRange(cheatNote, sizeof(cheatNote));
-	sharedAddr[0] = index;
-	sharedAddr[1] = (u32)cheatNote;
-	sharedAddr[4] = 0x544E4843; // 'CHNT'
-	cheatsWait(0x544E4843);
-	DC_InvalidateRange(cheatNote, sizeof(cheatNote));
-	cheatNote[sizeof(cheatNote) - 1] = 0;
-	for (u32 i = 0; cheatNote[i]; i++) {
-		const unsigned char c = (unsigned char)cheatNote[i];
+static void cheatsCleanText(char *text) {
+	for (u32 i = 0; text[i]; i++) {
+		const unsigned char c = (unsigned char)text[i];
 		if (c < 0x20) {
-			cheatNote[i] = ' ';
+			text[i] = ' ';
 		} else if (c >= 0x7F) {
-			cheatNote[i] = '?';
+			text[i] = '?';
 		}
 	}
+}
+
+static void cheatsFetchNote(u32 index) {
+	DC_FlushRange(cheatInfo, sizeof(cheatInfo));
+	sharedAddr[0] = index;
+	sharedAddr[1] = (u32)cheatInfo;
+	sharedAddr[4] = 0x544E4843; // 'CHNT'
+	cheatsWait(0x544E4843);
+	DC_InvalidateRange(cheatInfo, sizeof(cheatInfo));
+	cheatInfo[63] = 0;
+	cheatInfo[sizeof(cheatInfo) - 1] = 0;
+	cheatsCleanText(cheatName);
+	cheatsCleanText(cheatNote);
 }
 
 static u32 cheatsNoteLength(void) {
@@ -560,6 +569,20 @@ static void cheatsDrawNote(u32 offset) {
 	}
 	line[32] = 0;
 	print(0, 19, line, FONT_WHITE, false);
+}
+
+// Full name and description, shown while Right is held
+static void cheatsDrawInfo(void) {
+	clearScreen(false);
+	print(1, 0, (const unsigned char *)"Info", FONT_LIGHT_GRAY, false);
+	int y = printMsg(2, (const unsigned char *)cheatName, FONT_LIGHT_BLUE, false);
+	if (y < 0x18) {
+		if (cheatNote[0]) {
+			printMsg(y + 1, (const unsigned char *)cheatNote, FONT_WHITE, false);
+		} else {
+			print(1, y + 1, (const unsigned char *)"(no description)", FONT_DARKER_GRAY, false);
+		}
+	}
 }
 
 static void cheatsDrawList(u32 folder, const char *folderName, u32 total, u32 top, u32 cursor, u32 flags, const unsigned char *message) {
@@ -629,7 +652,7 @@ static void cheatsDrawList(u32 folder, const char *folderName, u32 total, u32 to
 	}
 	print(0, 18, (const unsigned char *)"Info:", FONT_DARKER_GRAY, false);
 	print(1, 21, (const unsigned char *)"A: on/off/open  B: back", FONT_LIGHT_GRAY, false);
-	print(1, 22, (const unsigned char *)"Left/Right: page", FONT_LIGHT_GRAY, false);
+	print(1, 22, (const unsigned char *)"Hold Right: info  L/R: page", FONT_LIGHT_GRAY, false);
 }
 
 static void cheatsMenu(void) {
@@ -665,6 +688,7 @@ static void cheatsMenu(void) {
 	u32 marquee = 0;
 	u32 marqueeTimer = 0;
 	bool redraw = true;
+	bool infoShown = false;
 	const unsigned char *message = NULL;
 
 	// Keys that are already down (the A that opened this menu) do not count as presses
@@ -686,8 +710,10 @@ static void cheatsMenu(void) {
 			noteIndex = current->index;
 			marquee = 0;
 			marqueeTimer = 0;
-			cheatsDrawNote(0);
-		} else if (cheatsNoteLength() > 32) {
+			if (!infoShown) {
+				cheatsDrawNote(0);
+			}
+		} else if (!infoShown && cheatsNoteLength() > 32) {
 			marqueeTimer++;
 			if (marqueeTimer >= 8) {
 				marqueeTimer = 0;
@@ -699,7 +725,7 @@ static void cheatsMenu(void) {
 		cheatsFrame();
 
 		const u32 now = KEYS & CHEATS_KEYS;
-		const u32 dirs = KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT;
+		const u32 dirs = KEY_UP | KEY_DOWN;
 		u32 pressed = now & ~held;
 		if (now & dirs) {
 			holdFrames++;
@@ -711,6 +737,19 @@ static void cheatsMenu(void) {
 		}
 		held = now;
 
+		// Hold Right: show the full name and description until it is released
+		if (now & KEY_RIGHT) {
+			if (!infoShown) {
+				cheatsDrawInfo();
+				infoShown = true;
+			}
+			continue;
+		} else if (infoShown) {
+			infoShown = false;
+			redraw = true;
+			continue;
+		}
+
 		if (!pressed) {
 			continue;
 		}
@@ -720,9 +759,9 @@ static void cheatsMenu(void) {
 			newCursor = (cursor > 0) ? cursor - 1 : total - 1;
 		} else if (pressed & KEY_DOWN) {
 			newCursor = (cursor < total - 1) ? cursor + 1 : 0;
-		} else if (pressed & KEY_LEFT) {
+		} else if (pressed & KEY_L) {
 			newCursor = (cursor > CHEATS_VISIBLE) ? cursor - CHEATS_VISIBLE : 0;
-		} else if (pressed & KEY_RIGHT) {
+		} else if (pressed & KEY_R) {
 			newCursor = (cursor + CHEATS_VISIBLE < total) ? cursor + CHEATS_VISIBLE : total - 1;
 		} else if (pressed & KEY_A) {
 			const CheatRow row = *current;

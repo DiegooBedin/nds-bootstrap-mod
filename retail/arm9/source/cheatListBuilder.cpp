@@ -161,6 +161,7 @@ bool parseBlock(const std::vector<u8>& buf, size_t dataSize, bool selectedFlagsO
 
 			Item folder;
 			folder.name = cleanText(std::string(base + nameOff, len(nameOff)));
+			if (folder.name.size() > 63) folder.name.resize(63);
 			folder.note = cleanText(std::string(base + noteOff, len(noteOff)));
 			folder.enabled = false;
 			folder.folder = true;
@@ -190,6 +191,7 @@ bool parseBlock(const std::vector<u8>& buf, size_t dataSize, bool selectedFlagsO
 			if (words > 0 && words <= 0x800 && dataOff + 4 + (size_t)words * 4 <= dataSize) {
 				Item item;
 				item.name = cleanText(std::string(base + nameOff, len(nameOff)));
+				if (item.name.size() > 63) item.name.resize(63);
 				item.note = cleanText(std::string(base + noteOff, len(noteOff)));
 				item.enabled = selectedFlagsOn && ((w0 & 0xff000000) != 0) && selectValue;
 				item.folder = false;
@@ -313,7 +315,7 @@ u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selec
 	size_t S = 0, A = 0;
 	size_t noteLimit = 0;
 	bool fits = false;
-	const size_t noteLimits[] = {120, 80, 48, 24};
+	const size_t noteLimits[] = {254, 160, 120, 80, 48, 24};
 	for (size_t i = 0; i < sizeof(noteLimits) / sizeof(noteLimits[0]) && !fits; i++) {
 		noteLimit = noteLimits[i];
 		fits = layout(items, noteLimit, budget, S, A);
