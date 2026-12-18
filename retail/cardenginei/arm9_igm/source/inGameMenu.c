@@ -466,33 +466,129 @@ static void drawCursor(u8 line) {
 }
 
 #ifndef B4DS
-// Custom build: turn the cheats that were loaded at launch on/off from the menu.
-// 0 = off, 1 = on, 2 = no cheats loaded for this game, 3 = not supported here
-static u8 cheatsState = 3;
+// Custom build: in-game cheat list. The ARM7 side owns the list (see cheat_list.h) and answers
+// the commands 'CHLS' (give me the names) and 'CHSW' (switch cheat N on/off).
+#define CHEATS_VISIBLE 18
 
-static void cheatsCommand(bool toggle) {
-	// ARM7 answers in sharedAddr[0]. If it does not know the command
-	// (other engine variants), the value stays >= 0x10 and we show "unavailable".
-	sharedAddr[0] = toggle ? 0x11 : 0x10;
-	sharedAddr[4] = 0x47544843; // 'CHTG'
+static char cheatPage[CHEATS_VISIBLE][32] __attribute__((aligned(4)));
+
+static void cheatsWait(u32 cmd) {
 	do {
 		while (REG_VCOUNT != 191) mySwiDelay(100);
 		while (REG_VCOUNT == 191) mySwiDelay(100);
-	} while (sharedAddr[4] == 0x47544843);
-
-	cheatsState = (sharedAddr[0] <= 2) ? (u8)sharedAddr[0] : 3;
+	} while (sharedAddr[4] == cmd);
 }
 
-static const unsigned char *cheatsLabel(void) {
-	switch(cheatsState) {
-		case 0:
-			return (const unsigned char *)"Cheats: OFF";
-		case 1:
-			return (const unsigned char *)"Cheats: ON";
-		case 2:
-			return (const unsigned char *)"Cheats: none loaded";
-		default:
-			return (const unsigned char *)"Cheats: unavailable";
+// Asks ARM7 for `n` names starting at `first`. Returns the number of cheats (0xFFFFFFFF = no list).
+static u32 cheatsFetch(u32 first, u32 n, u32 *flags) {
+	DC_FlushRange(cheatPage, sizeof(cheatPage));
+	sharedAddr[0] = first;
+	sharedAddr[1] = (u32)cheatPage;
+	sharedAddr[2] = n;
+	sharedAddr[4] = 0x534C4843; // 'CHLS'
+	cheatsWait(0x534C4843);
+	DC_InvalidateRange(cheatPage, sizeof(cheatPage));
+	*flags = sharedAddr[1];
+	return sharedAddr[0];
+}
+
+static u32 cheatsSwitch(u32 index) {
+	sharedAddr[0] = index;
+	sharedAddr[4] = 0x57534843; // 'CHSW'
+	cheatsWait(0x57534843);
+	return sharedAddr[0];
+}
+
+static void cheatsMenu(void) {
+	u32 flags = 0;
+	u32 count = cheatsFetch(0, CHEATS_VISIBLE, &flags);
+
+	if (count == 0xFFFFFFFF || count == 0 || count > 1000) {
+		clearScreen(false);
+		print(1, 1, (const unsigned char *)"No cheat list for this game.", FONT_WHITE, false);
+		printMsg(3, (const unsigned char *)"The game needs cheats in TWiLight Menu++'s cheat database (usrcheat.dat). "
+			"Launch it with the nds-bootstrap Nightly build.", FONT_LIGHT_GRAY, false);
+		print(1, 8, (const unsigned char *)"ARM7 reply:", FONT_DARKER_GRAY, false);
+		printHex(13, 8, count, 4, FONT_DARKER_GRAY, false);
+		print(1, 0x18 - 1, (const unsigned char *)"B: back", FONT_LIGHT_GRAY, false);
+		do {
+			while (REG_VCOUNT != 191) mySwiDelay(100);
+			while (REG_VCOUNT == 191) mySwiDelay(100);
+		} while(KEYS & KEY_A);
+		waitKeys(KEY_B | KEY_A);
+		return;
+	}
+
+	u32 cursor = 0;
+	u32 top = 0;
+	u32 loadedTop = 0;
+	const unsigned char *message = NULL;
+
+	while (1) {
+		clearScreen(false);
+
+		const u32 visible = (count - top < CHEATS_VISIBLE) ? (count - top) : CHEATS_VISIBLE;
+		for (u32 i = 0; i < visible; i++) {
+			unsigned char line[32];
+			u32 k = 0;
+			line[k++] = cheatPage[i][31] ? '*' : ' ';
+			line[k++] = ' ';
+			for (u32 c = 0; c < 28 && cheatPage[i][c]; c++) {
+				const unsigned char ch = (unsigned char)cheatPage[i][c];
+				line[k++] = (ch >= 0x20 && ch < 0x7F) ? ch : '?';
+			}
+			line[k] = 0;
+			print(2, i, line, cheatPage[i][31] ? FONT_LIME : FONT_WHITE, false);
+		}
+		drawCursor(cursor - top);
+
+		print(1, 0x18 - 3 - 1, (const unsigned char *)"A: on/off   B: back", FONT_LIGHT_GRAY, false);
+		printDec(1, 0x18 - 3 - 2, cursor + 1, 3, FONT_LIGHT_GRAY, false);
+		printChar(4, 0x18 - 3 - 2, '/', FONT_LIGHT_GRAY, false);
+		printDec(5, 0x18 - 3 - 2, count, 3, FONT_LIGHT_GRAY, false);
+		if (flags & 1) {
+			print(10, 0x18 - 3 - 2, (const unsigned char *)"(list cut: too many)", FONT_RED, false);
+		}
+		if (message) {
+			print(1, 0x18 - 3 - 3, message, FONT_RED, false);
+		}
+		message = NULL;
+
+		waitKeys(KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_A | KEY_B);
+
+		if (KEYS & KEY_UP) {
+			cursor = (cursor > 0) ? cursor - 1 : count - 1;
+		} else if (KEYS & KEY_DOWN) {
+			cursor = (cursor < count - 1) ? cursor + 1 : 0;
+		} else if (KEYS & KEY_LEFT) {
+			cursor = (cursor > CHEATS_VISIBLE) ? cursor - CHEATS_VISIBLE : 0;
+		} else if (KEYS & KEY_RIGHT) {
+			cursor = (cursor + CHEATS_VISIBLE < count) ? cursor + CHEATS_VISIBLE : count - 1;
+		} else if (KEYS & KEY_A) {
+			const u32 res = cheatsSwitch(cursor);
+			if (res == 2) {
+				message = (const unsigned char *)"No room: too many cheats on.";
+			} else if (res > 2) {
+				message = (const unsigned char *)"Could not change this cheat.";
+			}
+			loadedTop = 0xFFFFFFFF; // Reload names/states
+		} else if (KEYS & KEY_B) {
+			do {
+				while (REG_VCOUNT != 191) mySwiDelay(100);
+				while (REG_VCOUNT == 191) mySwiDelay(100);
+			} while(KEYS & KEY_B);
+			return;
+		}
+
+		if (cursor < top) {
+			top = cursor;
+		} else if (cursor >= top + CHEATS_VISIBLE) {
+			top = cursor - CHEATS_VISIBLE + 1;
+		}
+		if (top != loadedTop) {
+			cheatsFetch(top, CHEATS_VISIBLE, &flags);
+			loadedTop = top;
+		}
 	}
 }
 #endif
@@ -505,7 +601,7 @@ static void drawMainMenu(MenuItem *menuItems, int menuItemCount) {
 		const unsigned char *label;
 		#ifndef B4DS
 		if(menuItems[i] == MENU_CHEATS)
-			label = cheatsLabel();
+			label = (const unsigned char *)"Cheats";
 		else
 		#endif
 			label = igmText.menu[menuItems[i]];
@@ -992,11 +1088,6 @@ u32 inGameMenu(s32 *mainScreen, u32 consoleModel, s32 *exceptionRegisters) {
 		while (REG_VCOUNT == 191) mySwiDelay(100);
 	} while(KEYS & igmText.hotkey);
 
-	#ifndef B4DS
-	if(!exception)
-		cheatsCommand(false); // Ask ARM7 if cheats are loaded, and whether they are on or off
-	#endif
-
 	u8 cursorPosition = 0;
 	while (sharedAddr[4] == 0x554E454D) {
 		drawMainMenu(menuItems, menuItemCount);
@@ -1067,7 +1158,7 @@ u32 inGameMenu(s32 *mainScreen, u32 consoleModel, s32 *exceptionRegisters) {
 					break;
 				#ifndef B4DS
 				case MENU_CHEATS:
-					cheatsCommand(true);
+					cheatsMenu();
 					break;
 				#endif
 				case MENU_RAM_VIEWER:

@@ -23,7 +23,56 @@ extern s32 mainScreen;
 extern u8 consoleModel;
 
 extern u32 cheatEngineAddr;
-extern volatile bool cheatsActive;
+
+// Custom build: in-game cheat list (see cheat_list.h)
+#include "cheat_list.h"
+
+// Finds the cheat catalog that the loader put in the cheat data area. NULL if there is none.
+static chlHeader* chlFind(void) {
+	if (*(u32*)cheatEngineAddr != 0x3E4) {
+		return NULL; // Cheat engine was not loaded for this game
+	}
+	const u32* p = (const u32*)(cheatEngineAddr + 0x3E8);
+	const u32* end = p + (0x4400 / 4);
+	for (; p < end; p++) {
+		if (p[0] == CHL_MAGIC0 && p[1] == CHL_MAGIC1) {
+			chlHeader* h = (chlHeader*)p;
+			if (h->count > 0 && h->count <= 1000 && h->activeCap <= 0x4000 && (u32)h - h->activeCap >= cheatEngineAddr + 0x3E8) {
+				return h;
+			}
+			return NULL;
+		}
+	}
+	return NULL;
+}
+
+static chlEntry* chlEntries(chlHeader* h) {
+	return (chlEntry*)((u32)h + sizeof(chlHeader));
+}
+
+// Rebuilds the active region (the part the cheat engine runs) from the enabled entries.
+// Returns false, without having finished, if the enabled cheats do not fit.
+static bool chlRebuild(chlHeader* h) {
+	chlEntry* e = chlEntries(h);
+	u32* dst = (u32*)((u32)h - h->activeCap);
+	const u32* limit = (const u32*)h - 2; // Keep room for the terminator
+
+	for (u32 i = 0; i < h->count; i++) {
+		if (!e[i].enabled) {
+			continue;
+		}
+		if (dst + e[i].words > limit) {
+			return false;
+		}
+		const u32* src = (const u32*)((u32)h + e[i].codeOff);
+		for (u32 w = 0; w < e[i].words; w++) {
+			*dst++ = src[w];
+		}
+	}
+	*dst++ = 0xCF000000;
+	*dst = 0;
+	return true;
+}
 
 extern vu32* volatile sharedAddr;
 // extern bool returnToMenu;
@@ -188,18 +237,63 @@ void inGameMenu(void) {
 				case 0x4E414D52: // RMAN
 					restorePreManual();
 					break;
-				case 0x47544843: // CHTG (custom build: cheats on/off)
-					// In:  sharedAddr[0] = 0x10 (just ask) or 0x11 (toggle)
-					// Out: sharedAddr[0] = 0 (off), 1 (on) or 2 (no cheats loaded for this game)
-					if (*(u32*)cheatEngineAddr == 0x3E4 && *(u32*)(cheatEngineAddr+0x3E8) != 0xCF000000) {
-						if (sharedAddr[0] == 0x11) {
-							cheatsActive = !cheatsActive;
+				case 0x534C4843: { // CHLS (custom build: list cheats)
+					// In:  sharedAddr[0] = first index, sharedAddr[1] = ARM9 buffer (32 bytes per cheat),
+					//      sharedAddr[2] = how many to copy (max 24)
+					// Out: sharedAddr[0] = total number of cheats, 0xFFFFFFFF if the game has no cheat list,
+					//      sharedAddr[1] = flags (CHL_FLAG_*)
+					// Buffer: 31 chars of name (NUL padded) + 1 byte (1 = enabled)
+					chlHeader* h = chlFind();
+					const u32 first = sharedAddr[0];
+					char* out = (char*)sharedAddr[1];
+					u32 n = sharedAddr[2];
+					if (!h) {
+						sharedAddr[0] = 0xFFFFFFFF;
+						sharedAddr[1] = 0;
+						break;
+					}
+					if (n > 24) {
+						n = 24;
+					}
+					if (((u32)out >> 24) == 0x02) {
+						chlEntry* e = chlEntries(h);
+						for (u32 i = 0; i < n && first + i < h->count; i++) {
+							const char* name = (const char*)((u32)h + e[first + i].nameOff);
+							char* d = out + i * 32;
+							u32 k = 0;
+							for (; k < 30 && name[k]; k++) {
+								d[k] = name[k];
+							}
+							for (; k < 31; k++) {
+								d[k] = 0;
+							}
+							d[31] = e[first + i].enabled ? 1 : 0;
 						}
-						sharedAddr[0] = cheatsActive ? 1 : 0;
+					}
+					sharedAddr[1] = h->flags;
+					sharedAddr[0] = h->count;
+					break;
+				}
+				case 0x57534843: { // CHSW (custom build: switch one cheat on/off)
+					// In:  sharedAddr[0] = index
+					// Out: sharedAddr[0] = 0 (now off), 1 (now on), 2 (no room for it), 0xFFFFFFFF (error)
+					chlHeader* h = chlFind();
+					const u32 idx = sharedAddr[0];
+					if (!h || idx >= h->count) {
+						sharedAddr[0] = 0xFFFFFFFF;
+						break;
+					}
+					chlEntry* e = chlEntries(h);
+					e[idx].enabled ^= 1;
+					if (chlRebuild(h)) {
+						sharedAddr[0] = e[idx].enabled ? 1 : 0;
 					} else {
+						e[idx].enabled ^= 1;
+						chlRebuild(h);
 						sharedAddr[0] = 2;
 					}
 					break;
+				}
 				case 0x524D4152: // RAMR
 					u32* dst = (u32*)((u32)sharedAddr[0]);
 					u32* src = (u32*)((u32)sharedAddr[1]);

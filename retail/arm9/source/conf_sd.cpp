@@ -26,6 +26,7 @@
 #include "hex.h"
 #include "cardengine_header_arm7.h"
 #include "cheat_engine.h"
+#include "cheatListBuilder.h"
 #include "configuration.h"
 #include "conf_sd.h"
 #include "nitrofs.h"
@@ -1947,6 +1948,26 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
 		conf->wideCheatSize = getFileSize(wideCheatFilePath.c_str());
 		// conf->apPatchSize = getFileSize(conf->apPatchPath);
 		conf->cheatSize = getFileSize(cheatFilePath.c_str());
+
+		// Custom build: in-game cheat list. Builds a file with ALL the cheats of this game (from
+		// TWiLight Menu++'s usrcheat.dat, only read) and uses it instead of cheatData.bin. The cheats
+		// TWiLight Menu++ had selected start ON, the rest start OFF. If anything fails, nothing changes.
+		if (!conf->isDSiWare && !conf->b4dsMode) {
+			const bool hadCheats = (conf->cheatSize > 4);
+			// DSi-enhanced games get a smaller ROM cache when cheats are loaded, so for them only
+			// do this when cheats were already selected (the cost is then already paid).
+			if (unitCode == 0 || hadCheats) {
+				const char* usrcheatPath = conf->gameOnFlashcard ? "fat:/_nds/TWiLightMenu/extras/usrcheat.dat" : "sd:/_nds/TWiLightMenu/extras/usrcheat.dat";
+				const char* listPath = conf->gameOnFlashcard ? "fat:/_nds/nds-bootstrap/cheatDataIgm.bin" : "sd:/_nds/nds-bootstrap/cheatDataIgm.bin";
+				const u32 prefix = (u32)conf->wideCheatSize + (u32)conf->apPatchSize;
+				const u32 budget = (prefix < 0x3000) ? (0x3800 - prefix) : 0x800;
+				const u32 listSize = buildCheatListFile(conf->ndsPath, usrcheatPath, hadCheats, listPath, budget);
+				if (listSize > 4) {
+					cheatFilePath = listPath;
+					conf->cheatSize = listSize;
+				}
+			}
+		}
 
 		//bool wideCheatFound = (access(wideCheatFilePath.c_str(), F_OK) == 0);
 
