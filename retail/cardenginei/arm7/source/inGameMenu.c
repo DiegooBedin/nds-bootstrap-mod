@@ -50,19 +50,27 @@ static chlEntry* chlEntries(chlHeader* h) {
 	return (chlEntry*)((u32)h + sizeof(chlHeader));
 }
 
+// Number of code words of all the cheats that are on
+static u32 chlEnabledWords(chlHeader* h) {
+	chlEntry* e = chlEntries(h);
+	u32 sum = 0;
+	for (u32 i = 0; i < h->count; i++) {
+		if (e[i].enabled && !(e[i].flags & CHL_ENTRY_FOLDER)) {
+			sum += e[i].words;
+		}
+	}
+	return sum;
+}
+
 // Rebuilds the active region (the part the cheat engine runs) from the enabled entries.
-// Returns false, without having finished, if the enabled cheats do not fit.
-static bool chlRebuild(chlHeader* h) {
+// The caller has already checked that they fit.
+static void chlRebuild(chlHeader* h) {
 	chlEntry* e = chlEntries(h);
 	u32* dst = (u32*)((u32)h - h->activeCap);
-	const u32* limit = (const u32*)h - 2; // Keep room for the terminator
 
 	for (u32 i = 0; i < h->count; i++) {
-		if (!e[i].enabled) {
+		if (!e[i].enabled || (e[i].flags & CHL_ENTRY_FOLDER)) {
 			continue;
-		}
-		if (dst + e[i].words > limit) {
-			return false;
 		}
 		const u32* src = (const u32*)((u32)h + e[i].codeOff);
 		for (u32 w = 0; w < e[i].words; w++) {
@@ -71,7 +79,6 @@ static bool chlRebuild(chlHeader* h) {
 	}
 	*dst++ = 0xCF000000;
 	*dst = 0;
-	return true;
 }
 
 extern vu32* volatile sharedAddr;
@@ -238,15 +245,16 @@ void inGameMenu(void) {
 					restorePreManual();
 					break;
 				case 0x534C4843: { // CHLS (custom build: list cheats)
-					// In:  sharedAddr[0] = first index, sharedAddr[1] = ARM9 buffer (32 bytes per cheat),
-					//      sharedAddr[2] = how many to copy (max 24)
-					// Out: sharedAddr[0] = total number of cheats, 0xFFFFFFFF if the game has no cheat list,
+					// In:  sharedAddr[0] = first row, sharedAddr[1] = ARM9 buffer (32 bytes per row),
+					//      sharedAddr[2] = (folder << 16) | rows wanted (max 24); folder = CHL_ROOT for the top level
+					// Out: sharedAddr[0] = rows in that folder, 0xFFFFFFFF if the game has no cheat list,
 					//      sharedAddr[1] = flags (CHL_FLAG_*)
-					// Buffer: 31 chars of name (NUL padded) + 1 byte (1 = enabled)
+					// Row: char name[28]; u16 index; u8 kind (0 cheat, 1 folder); u8 enabled (folder: how many are on)
 					chlHeader* h = chlFind();
 					const u32 first = sharedAddr[0];
-					char* out = (char*)sharedAddr[1];
-					u32 n = sharedAddr[2];
+					u8* out = (u8*)sharedAddr[1];
+					u32 n = sharedAddr[2] & 0xFFFF;
+					const u16 folder = (u16)(sharedAddr[2] >> 16);
 					if (!h) {
 						sharedAddr[0] = 0xFFFFFFFF;
 						sharedAddr[1] = 0;
@@ -255,43 +263,112 @@ void inGameMenu(void) {
 					if (n > 24) {
 						n = 24;
 					}
-					if (((u32)out >> 24) == 0x02) {
-						chlEntry* e = chlEntries(h);
-						for (u32 i = 0; i < n && first + i < h->count; i++) {
-							const char* name = (const char*)((u32)h + e[first + i].nameOff);
-							char* d = out + i * 32;
-							u32 k = 0;
-							for (; k < 30 && name[k]; k++) {
-								d[k] = name[k];
-							}
-							for (; k < 31; k++) {
-								d[k] = 0;
-							}
-							d[31] = e[first + i].enabled ? 1 : 0;
+					if (((u32)out >> 24) != 0x02) {
+						n = 0;
+					}
+					chlEntry* e = chlEntries(h);
+					u32 total = 0;
+					u32 filled = 0;
+					for (u32 i = 0; i < h->count; i++) {
+						if (e[i].parent != folder) {
+							continue;
 						}
+						if (total >= first && filled < n) {
+							u8* row = out + filled * 32;
+							const char* name = (const char*)((u32)h + e[i].nameOff);
+							u32 k = 0;
+							for (; k < 27 && name[k]; k++) {
+								row[k] = name[k];
+							}
+							for (; k < 28; k++) {
+								row[k] = 0;
+							}
+							row[28] = (u8)i;
+							row[29] = (u8)(i >> 8);
+							if (e[i].flags & CHL_ENTRY_FOLDER) {
+								u32 on = 0;
+								for (u32 j = i + 1; j < h->count; j++) {
+									if (e[j].parent == i && e[j].enabled) {
+										on++;
+									}
+								}
+								row[30] = 1;
+								row[31] = (u8)(on > 255 ? 255 : on);
+							} else {
+								row[30] = 0;
+								row[31] = e[i].enabled ? 1 : 0;
+							}
+							filled++;
+						}
+						total++;
 					}
 					sharedAddr[1] = h->flags;
-					sharedAddr[0] = h->count;
+					sharedAddr[0] = total;
 					break;
 				}
 				case 0x57534843: { // CHSW (custom build: switch one cheat on/off)
-					// In:  sharedAddr[0] = index
+					// In:  sharedAddr[0] = index of the cheat
 					// Out: sharedAddr[0] = 0 (now off), 1 (now on), 2 (no room for it), 0xFFFFFFFF (error)
 					chlHeader* h = chlFind();
 					const u32 idx = sharedAddr[0];
-					if (!h || idx >= h->count) {
+					if (!h || idx >= h->count || (chlEntries(h)[idx].flags & CHL_ENTRY_FOLDER)) {
 						sharedAddr[0] = 0xFFFFFFFF;
 						break;
 					}
 					chlEntry* e = chlEntries(h);
-					e[idx].enabled ^= 1;
-					if (chlRebuild(h)) {
-						sharedAddr[0] = e[idx].enabled ? 1 : 0;
+					const u16 parent = e[idx].parent;
+					const bool turnOn = !e[idx].enabled;
+					const bool one = turnOn && parent != CHL_ROOT && (e[parent].flags & CHL_ENTRY_ONE);
+
+					// Would the result fit? Check before changing anything.
+					u32 words = chlEnabledWords(h);
+					if (turnOn) {
+						words += e[idx].words;
+						if (one) {
+							for (u32 i = 0; i < h->count; i++) {
+								if (i != idx && e[i].parent == parent && e[i].enabled) {
+									words -= e[i].words;
+								}
+							}
+						}
 					} else {
-						e[idx].enabled ^= 1;
-						chlRebuild(h);
-						sharedAddr[0] = 2;
+						words -= e[idx].words;
 					}
+					if (words + 2 > h->activeCap / 4) {
+						sharedAddr[0] = 2;
+						break;
+					}
+
+					if (one) {
+						for (u32 i = 0; i < h->count; i++) {
+							if (i != idx && e[i].parent == parent) {
+								e[i].enabled = 0;
+							}
+						}
+					}
+					e[idx].enabled = turnOn ? 1 : 0;
+					chlRebuild(h);
+					sharedAddr[0] = e[idx].enabled;
+					break;
+				}
+				case 0x544E4843: { // CHNT (custom build: note/description of a cheat)
+					// In:  sharedAddr[0] = index, sharedAddr[1] = ARM9 buffer of 128 bytes
+					// Out: sharedAddr[0] = length of the note (0 if none)
+					chlHeader* h = chlFind();
+					const u32 idx = sharedAddr[0];
+					char* out = (char*)sharedAddr[1];
+					u32 len = 0;
+					if (h && idx < h->count && ((u32)out >> 24) == 0x02) {
+						const chlEntry* e = &chlEntries(h)[idx];
+						if (e->noteOff) {
+							const char* note = (const char*)((u32)h + e->noteOff);
+							for (; len < 127 && note[len]; len++) {
+								out[len] = note[len];
+							}
+						}
+						out[len] = 0;
+					}
+					sharedAddr[0] = len;
 					break;
 				}
 				case 0x524D4152: // RAMR

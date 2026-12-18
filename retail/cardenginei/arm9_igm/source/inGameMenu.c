@@ -13,6 +13,9 @@
 #include "cardengine_header_arm9.h"
 #include "nds_header.h"
 #include "tonccpy.h"
+#ifndef B4DS
+#include "cheat_list.h"
+#endif
 
 void DC_InvalidateRange(const void *base, u32 size);
 void DC_FlushRange(const void *base, u32 size);
@@ -467,24 +470,39 @@ static void drawCursor(u8 line) {
 
 #ifndef B4DS
 // Custom build: in-game cheat list. The ARM7 side owns the list (see cheat_list.h) and answers
-// the commands 'CHLS' (give me the names) and 'CHSW' (switch cheat N on/off).
-#define CHEATS_VISIBLE 18
+// the commands 'CHLS' (rows of a folder), 'CHSW' (switch cheat N on/off) and 'CHNT' (note of cheat N).
+#define CHEATS_VISIBLE 16
+#define CHEATS_ROOT 0xFFFF
+#define CHEATS_KEYS (KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_A | KEY_B)
 
-static char cheatPage[CHEATS_VISIBLE][32] __attribute__((aligned(4)));
+typedef struct {
+	char name[28];
+	u16 index;
+	u8 kind;    // 0 = cheat, 1 = folder
+	u8 enabled; // cheat: 1 = on. Folder: how many cheats inside it are on
+} CheatRow;
+
+static CheatRow cheatPage[CHEATS_VISIBLE] __attribute__((aligned(32)));
+static char cheatNote[128] __attribute__((aligned(32)));
+
+static void cheatsFrame(void) {
+	while (REG_VCOUNT != 191) mySwiDelay(100);
+	while (REG_VCOUNT == 191) mySwiDelay(100);
+}
 
 static void cheatsWait(u32 cmd) {
 	do {
-		while (REG_VCOUNT != 191) mySwiDelay(100);
-		while (REG_VCOUNT == 191) mySwiDelay(100);
+		cheatsFrame();
 	} while (sharedAddr[4] == cmd);
 }
 
-// Asks ARM7 for `n` names starting at `first`. Returns the number of cheats (0xFFFFFFFF = no list).
-static u32 cheatsFetch(u32 first, u32 n, u32 *flags) {
+// Asks ARM7 for the rows of a folder starting at `first`. Returns how many rows the folder has
+// (0xFFFFFFFF = this game has no cheat list).
+static u32 cheatsFetch(u32 first, u32 folder, u32 *flags) {
 	DC_FlushRange(cheatPage, sizeof(cheatPage));
 	sharedAddr[0] = first;
 	sharedAddr[1] = (u32)cheatPage;
-	sharedAddr[2] = n;
+	sharedAddr[2] = (folder << 16) | CHEATS_VISIBLE;
 	sharedAddr[4] = 0x534C4843; // 'CHLS'
 	cheatsWait(0x534C4843);
 	DC_InvalidateRange(cheatPage, sizeof(cheatPage));
@@ -499,95 +517,277 @@ static u32 cheatsSwitch(u32 index) {
 	return sharedAddr[0];
 }
 
+static void cheatsFetchNote(u32 index) {
+	DC_FlushRange(cheatNote, sizeof(cheatNote));
+	sharedAddr[0] = index;
+	sharedAddr[1] = (u32)cheatNote;
+	sharedAddr[4] = 0x544E4843; // 'CHNT'
+	cheatsWait(0x544E4843);
+	DC_InvalidateRange(cheatNote, sizeof(cheatNote));
+	cheatNote[sizeof(cheatNote) - 1] = 0;
+	for (u32 i = 0; cheatNote[i]; i++) {
+		const unsigned char c = (unsigned char)cheatNote[i];
+		if (c < 0x20) {
+			cheatNote[i] = ' ';
+		} else if (c >= 0x7F) {
+			cheatNote[i] = '?';
+		}
+	}
+}
+
+static u32 cheatsNoteLength(void) {
+	u32 len = 0;
+	while (cheatNote[len]) {
+		len++;
+	}
+	return len;
+}
+
+// Draws the note on one line. If it is longer than the screen it scrolls: `offset` is the first character shown.
+static void cheatsDrawNote(u32 offset) {
+	unsigned char line[33];
+	const u32 len = cheatsNoteLength();
+	if (len <= 32) {
+		for (u32 i = 0; i < 32; i++) {
+			line[i] = (i < len) ? (unsigned char)cheatNote[i] : ' ';
+		}
+	} else {
+		const u32 period = len + 6; // A small gap between the end and the start
+		for (u32 i = 0; i < 32; i++) {
+			const u32 pos = (offset + i) % period;
+			line[i] = (pos < len) ? (unsigned char)cheatNote[pos] : ' ';
+		}
+	}
+	line[32] = 0;
+	print(0, 19, line, FONT_WHITE, false);
+}
+
+static void cheatsDrawList(u32 folder, const char *folderName, u32 total, u32 top, u32 cursor, u32 flags, const unsigned char *message) {
+	clearScreen(false);
+
+	// Header
+	if (folder == CHEATS_ROOT) {
+		print(1, 0, (const unsigned char *)"Cheats", FONT_LIGHT_BLUE, false);
+	} else {
+		unsigned char head[32];
+		u32 k = 0;
+		head[k++] = '[';
+		for (u32 c = 0; c < 20 && folderName[c]; c++) {
+			head[k++] = (unsigned char)folderName[c];
+		}
+		head[k++] = ']';
+		head[k] = 0;
+		print(1, 0, head, FONT_LIGHT_BLUE, false);
+	}
+	printDec(0x20 - 8, 0, cursor + 1, 3, FONT_LIGHT_GRAY, false);
+	printChar(0x20 - 5, 0, '/', FONT_LIGHT_GRAY, false);
+	printDec(0x20 - 4, 0, total, 3, FONT_LIGHT_GRAY, false);
+
+	// Rows
+	const u32 visible = (total - top < CHEATS_VISIBLE) ? (total - top) : CHEATS_VISIBLE;
+	for (u32 i = 0; i < visible; i++) {
+		const CheatRow *row = &cheatPage[i];
+		unsigned char line[33];
+		u32 k = 0;
+		FontPalette palette = FONT_WHITE;
+		if (row->kind == 1) {
+			palette = FONT_LIGHT_BLUE;
+			line[k++] = '[';
+			for (u32 c = 0; c < 24 && row->name[c]; c++) {
+				line[k++] = (unsigned char)row->name[c];
+			}
+			line[k++] = ']';
+			if (row->enabled) {
+				line[k++] = ' ';
+				line[k++] = '*';
+				if (row->enabled >= 10) {
+					line[k++] = '0' + (row->enabled / 10) % 10;
+				}
+				line[k++] = '0' + row->enabled % 10;
+			}
+		} else {
+			if (row->enabled) {
+				palette = FONT_LIME;
+			}
+			line[k++] = row->enabled ? '*' : ' ';
+			line[k++] = ' ';
+			for (u32 c = 0; c < 28 && row->name[c]; c++) {
+				const unsigned char ch = (unsigned char)row->name[c];
+				line[k++] = (ch >= 0x20 && ch < 0x7F) ? ch : '?';
+			}
+		}
+		line[k] = 0;
+		print(2, 1 + i, line, palette, false);
+	}
+	drawCursor(1 + (cursor - top));
+
+	// Messages and help
+	if (message) {
+		print(1, 17, message, FONT_RED, false);
+	} else if (flags & CHL_FLAG_TRUNCATED) {
+		print(1, 17, (const unsigned char *)"(list cut: too many cheats)", FONT_RED, false);
+	}
+	print(0, 18, (const unsigned char *)"Info:", FONT_DARKER_GRAY, false);
+	print(1, 21, (const unsigned char *)"A: on/off/open  B: back", FONT_LIGHT_GRAY, false);
+	print(1, 22, (const unsigned char *)"Left/Right: page", FONT_LIGHT_GRAY, false);
+}
+
 static void cheatsMenu(void) {
 	u32 flags = 0;
-	u32 count = cheatsFetch(0, CHEATS_VISIBLE, &flags);
+	u32 folder = CHEATS_ROOT;
+	char folderName[28];
+	folderName[0] = 0;
+	u32 total = cheatsFetch(0, folder, &flags);
 
-	if (count == 0xFFFFFFFF || count == 0 || count > 1000) {
+	if (total == 0xFFFFFFFF || total == 0 || total > 1000) {
 		clearScreen(false);
 		print(1, 1, (const unsigned char *)"No cheat list for this game.", FONT_WHITE, false);
-		printMsg(3, (const unsigned char *)"The game needs cheats in TWiLight Menu++'s cheat database (usrcheat.dat). "
-			"Launch it with the nds-bootstrap Nightly build.", FONT_LIGHT_GRAY, false);
+		printMsg(3, (const unsigned char *)"The game needs cheats in the TWiLight Menu++ cheat database (usrcheat.dat). "
+			"Launch it with the Nightly bootstrap.", FONT_LIGHT_GRAY, false);
 		print(1, 8, (const unsigned char *)"ARM7 reply:", FONT_DARKER_GRAY, false);
-		printHex(13, 8, count, 4, FONT_DARKER_GRAY, false);
-		print(1, 0x18 - 1, (const unsigned char *)"B: back", FONT_LIGHT_GRAY, false);
+		printHex(13, 8, total, 4, FONT_DARKER_GRAY, false);
+		print(1, 21, (const unsigned char *)"B: back", FONT_LIGHT_GRAY, false);
 		do {
-			while (REG_VCOUNT != 191) mySwiDelay(100);
-			while (REG_VCOUNT == 191) mySwiDelay(100);
-		} while(KEYS & KEY_A);
+			cheatsFrame();
+		} while (KEYS & KEY_A);
 		waitKeys(KEY_B | KEY_A);
+		do {
+			cheatsFrame();
+		} while (KEYS & (KEY_A | KEY_B));
 		return;
 	}
 
 	u32 cursor = 0;
 	u32 top = 0;
-	u32 loadedTop = 0;
+	u32 rootCursor = 0;
+	u32 rootTop = 0;
+	u32 noteIndex = 0xFFFFFFFF;
+	u32 marquee = 0;
+	u32 marqueeTimer = 0;
+	bool redraw = true;
 	const unsigned char *message = NULL;
 
+	// Keys that are already down (the A that opened this menu) do not count as presses
+	u32 held = KEYS & CHEATS_KEYS;
+	u32 holdFrames = 0;
+
 	while (1) {
-		clearScreen(false);
+		if (redraw) {
+			cheatsDrawList(folder, folderName, total, top, cursor, flags, message);
+			message = NULL;
+			redraw = false;
+			noteIndex = 0xFFFFFFFF;
+		}
 
-		const u32 visible = (count - top < CHEATS_VISIBLE) ? (count - top) : CHEATS_VISIBLE;
-		for (u32 i = 0; i < visible; i++) {
-			unsigned char line[32];
-			u32 k = 0;
-			line[k++] = cheatPage[i][31] ? '*' : ' ';
-			line[k++] = ' ';
-			for (u32 c = 0; c < 28 && cheatPage[i][c]; c++) {
-				const unsigned char ch = (unsigned char)cheatPage[i][c];
-				line[k++] = (ch >= 0x20 && ch < 0x7F) ? ch : '?';
+		// Description of the highlighted row (scrolls if it is too long)
+		const CheatRow *current = &cheatPage[cursor - top];
+		if (current->index != noteIndex) {
+			cheatsFetchNote(current->index);
+			noteIndex = current->index;
+			marquee = 0;
+			marqueeTimer = 0;
+			cheatsDrawNote(0);
+		} else if (cheatsNoteLength() > 32) {
+			marqueeTimer++;
+			if (marqueeTimer >= 8) {
+				marqueeTimer = 0;
+				marquee++;
+				cheatsDrawNote(marquee);
 			}
-			line[k] = 0;
-			print(2, i, line, cheatPage[i][31] ? FONT_LIME : FONT_WHITE, false);
 		}
-		drawCursor(cursor - top);
 
-		print(1, 0x18 - 3 - 1, (const unsigned char *)"A: on/off   B: back", FONT_LIGHT_GRAY, false);
-		printDec(1, 0x18 - 3 - 2, cursor + 1, 3, FONT_LIGHT_GRAY, false);
-		printChar(4, 0x18 - 3 - 2, '/', FONT_LIGHT_GRAY, false);
-		printDec(5, 0x18 - 3 - 2, count, 3, FONT_LIGHT_GRAY, false);
-		if (flags & 1) {
-			print(10, 0x18 - 3 - 2, (const unsigned char *)"(list cut: too many)", FONT_RED, false);
-		}
-		if (message) {
-			print(1, 0x18 - 3 - 3, message, FONT_RED, false);
-		}
-		message = NULL;
+		cheatsFrame();
 
-		waitKeys(KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_A | KEY_B);
-
-		if (KEYS & KEY_UP) {
-			cursor = (cursor > 0) ? cursor - 1 : count - 1;
-		} else if (KEYS & KEY_DOWN) {
-			cursor = (cursor < count - 1) ? cursor + 1 : 0;
-		} else if (KEYS & KEY_LEFT) {
-			cursor = (cursor > CHEATS_VISIBLE) ? cursor - CHEATS_VISIBLE : 0;
-		} else if (KEYS & KEY_RIGHT) {
-			cursor = (cursor + CHEATS_VISIBLE < count) ? cursor + CHEATS_VISIBLE : count - 1;
-		} else if (KEYS & KEY_A) {
-			const u32 res = cheatsSwitch(cursor);
-			if (res == 2) {
-				message = (const unsigned char *)"No room: too many cheats on.";
-			} else if (res > 2) {
-				message = (const unsigned char *)"Could not change this cheat.";
+		const u32 now = KEYS & CHEATS_KEYS;
+		const u32 dirs = KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT;
+		u32 pressed = now & ~held;
+		if (now & dirs) {
+			holdFrames++;
+			if (holdFrames > 18 && (holdFrames % 4) == 0) {
+				pressed |= now & dirs; // Key repeat
 			}
-			loadedTop = 0xFFFFFFFF; // Reload names/states
-		} else if (KEYS & KEY_B) {
+		} else {
+			holdFrames = 0;
+		}
+		held = now;
+
+		if (!pressed) {
+			continue;
+		}
+
+		u32 newCursor = cursor;
+		if (pressed & KEY_UP) {
+			newCursor = (cursor > 0) ? cursor - 1 : total - 1;
+		} else if (pressed & KEY_DOWN) {
+			newCursor = (cursor < total - 1) ? cursor + 1 : 0;
+		} else if (pressed & KEY_LEFT) {
+			newCursor = (cursor > CHEATS_VISIBLE) ? cursor - CHEATS_VISIBLE : 0;
+		} else if (pressed & KEY_RIGHT) {
+			newCursor = (cursor + CHEATS_VISIBLE < total) ? cursor + CHEATS_VISIBLE : total - 1;
+		} else if (pressed & KEY_A) {
+			const CheatRow row = *current;
+			if (row.kind == 1) {
+				// Open the folder
+				rootCursor = cursor;
+				rootTop = top;
+				folder = row.index;
+				for (u32 c = 0; c < 28; c++) {
+					folderName[c] = row.name[c];
+				}
+				total = cheatsFetch(0, folder, &flags);
+				if (total == 0xFFFFFFFF || total == 0) {
+					folder = CHEATS_ROOT;
+					total = cheatsFetch(0, folder, &flags);
+					cursor = rootCursor;
+					top = rootTop;
+				} else {
+					cursor = 0;
+					top = 0;
+				}
+				cheatsFetch(top, folder, &flags);
+			} else {
+				const u32 res = cheatsSwitch(row.index);
+				if (res == 2) {
+					message = (const unsigned char *)"No room: too many cheats on.";
+				} else if (res > 2) {
+					message = (const unsigned char *)"Could not change this cheat.";
+				}
+				cheatsFetch(top, folder, &flags);
+			}
+			redraw = true;
+			held = KEYS & CHEATS_KEYS;
+			continue;
+		} else if (pressed & KEY_B) {
+			if (folder != CHEATS_ROOT) {
+				// Back to the top level, same place as before
+				folder = CHEATS_ROOT;
+				folderName[0] = 0;
+				total = cheatsFetch(0, folder, &flags);
+				cursor = rootCursor;
+				top = rootTop;
+				cheatsFetch(top, folder, &flags);
+				redraw = true;
+				held = KEYS & CHEATS_KEYS;
+				continue;
+			}
 			do {
-				while (REG_VCOUNT != 191) mySwiDelay(100);
-				while (REG_VCOUNT == 191) mySwiDelay(100);
-			} while(KEYS & KEY_B);
+				cheatsFrame();
+			} while (KEYS & (KEY_A | KEY_B));
 			return;
 		}
 
-		if (cursor < top) {
-			top = cursor;
-		} else if (cursor >= top + CHEATS_VISIBLE) {
-			top = cursor - CHEATS_VISIBLE + 1;
-		}
-		if (top != loadedTop) {
-			cheatsFetch(top, CHEATS_VISIBLE, &flags);
-			loadedTop = top;
+		if (newCursor != cursor) {
+			const u32 oldTop = top;
+			cursor = newCursor;
+			if (cursor < top) {
+				top = cursor;
+			} else if (cursor >= top + CHEATS_VISIBLE) {
+				top = cursor - CHEATS_VISIBLE + 1;
+			}
+			if (top != oldTop) {
+				cheatsFetch(top, folder, &flags);
+			}
+			redraw = true;
 		}
 	}
 }

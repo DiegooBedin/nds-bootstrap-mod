@@ -23,8 +23,12 @@ struct DatIndex {
 
 struct Item {
 	std::string name;
+	std::string note;
 	std::vector<u32> codes;
 	bool enabled;
+	bool folder;
+	bool oneOnly;
+	int parent; // Index of the folder it is in, -1 if none
 };
 
 u32 crc32calc(const u8* p, size_t len) {
@@ -98,6 +102,19 @@ bool findBlock(FILE* dat, u32 gameCode, u32 crc, long& pos, size_t& size) {
 	return false;
 }
 
+std::string cleanText(const std::string& in) {
+	std::string out = in;
+	for (size_t i = 0; i < out.size(); i++) {
+		const unsigned char c = (unsigned char)out[i];
+		if (c < 0x20) {
+			out[i] = ' ';
+		} else if (c >= 0x7F) {
+			out[i] = '?';
+		}
+	}
+	return out;
+}
+
 bool parseBlock(const std::vector<u8>& buf, size_t dataSize, bool selectedFlagsOn, std::vector<Item>& items) {
 	const char* base = (const char*)buf.data();
 	const size_t total = buf.size(); // dataSize + 8 zero bytes, so strings are always terminated
@@ -127,6 +144,7 @@ bool parseBlock(const std::vector<u8>& buf, size_t dataSize, bool selectedFlagsO
 	while (cc < cheatCount && pos < dataSize) {
 		u32 folderCount = 1;
 		bool oneOnly = false;
+		int folderIndex = -1;
 
 		u32 head = 0;
 		if (!rd32(pos, head)) {
@@ -140,6 +158,17 @@ bool parseBlock(const std::vector<u8>& buf, size_t dataSize, bool selectedFlagsO
 			folderCount = head & 0x00ffffff;
 			const size_t nameOff = pos + 4;
 			const size_t noteOff = nameOff + len(nameOff) + 1;
+
+			Item folder;
+			folder.name = cleanText(std::string(base + nameOff, len(nameOff)));
+			folder.note = cleanText(std::string(base + noteOff, len(noteOff)));
+			folder.enabled = false;
+			folder.folder = true;
+			folder.oneOnly = oneOnly;
+			folder.parent = -1;
+			folderIndex = (int)items.size();
+			items.push_back(folder);
+
 			pos = align4(noteOff + len(noteOff) + 1);
 			cc++;
 		}
@@ -160,11 +189,12 @@ bool parseBlock(const std::vector<u8>& buf, size_t dataSize, bool selectedFlagsO
 			}
 			if (words > 0 && words <= 0x800 && dataOff + 4 + (size_t)words * 4 <= dataSize) {
 				Item item;
-				item.name = std::string(base + nameOff, len(nameOff));
-				if (item.name.size() > 30) {
-					item.name.resize(30);
-				}
+				item.name = cleanText(std::string(base + nameOff, len(nameOff)));
+				item.note = cleanText(std::string(base + noteOff, len(noteOff)));
 				item.enabled = selectedFlagsOn && ((w0 & 0xff000000) != 0) && selectValue;
+				item.folder = false;
+				item.oneOnly = false;
+				item.parent = folderIndex;
 				if ((w0 & 0xff000000) && oneOnly) {
 					selectValue = false;
 				}
@@ -177,6 +207,57 @@ bool parseBlock(const std::vector<u8>& buf, size_t dataSize, bool selectedFlagsO
 		}
 	}
 	return !items.empty();
+}
+
+// Removes one entry, keeping the folder references of the others right
+void eraseItem(std::vector<Item>& items, size_t k) {
+	items.erase(items.begin() + k);
+	for (size_t i = 0; i < items.size(); i++) {
+		if (items[i].parent > (int)k) {
+			items[i].parent--;
+		}
+	}
+}
+
+bool hasChildren(const std::vector<Item>& items, size_t folder) {
+	for (size_t i = folder + 1; i < items.size(); i++) {
+		if (items[i].parent == (int)folder) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void pruneEmptyFolders(std::vector<Item>& items) {
+	for (int i = (int)items.size() - 1; i >= 0; i--) {
+		if (items[i].folder && !hasChildren(items, (size_t)i)) {
+			eraseItem(items, (size_t)i);
+		}
+	}
+}
+
+// Computes the size of the catalog (S) and of the active region (A). True if it all fits in `budget`.
+bool layout(const std::vector<Item>& items, size_t noteLimit, size_t budget, size_t& S, size_t& A) {
+	size_t allWords = 0, enabledWords = 0;
+	S = sizeof(chlHeader) + sizeof(chlEntry) * items.size();
+	for (size_t i = 0; i < items.size(); i++) {
+		S += align4(items[i].name.size() + 1);
+		const size_t noteLen = std::min(items[i].note.size(), noteLimit);
+		if (noteLen) {
+			S += align4(noteLen + 1);
+		}
+		S += items[i].codes.size() * 4;
+		allWords += items[i].codes.size();
+		if (items[i].enabled) {
+			enabledWords += items[i].codes.size();
+		}
+	}
+	const size_t maxA = allWords * 4 + 8; // Room for every cheat on at once
+	const size_t avail = (budget > S) ? (budget - S) : 0;
+	A = std::min(maxA, avail) & ~(size_t)3;
+	// Room for what starts ON plus some more to switch cheats on later
+	const size_t need = std::min(maxA, enabledWords * 4 + 8 + 0x200);
+	return A >= need;
 }
 
 } // namespace
@@ -221,31 +302,26 @@ u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selec
 	if (!parseBlock(buf, dataSize, selectedFlagsOn, items)) {
 		return 0;
 	}
+	pruneEmptyFolders(items);
+	if (items.empty()) {
+		return 0;
+	}
 
-	// Make everything fit in `budget`. Cheats that are off are dropped from the end of the list first.
+	// Make everything fit in `budget`: first by shortening the notes, then by dropping cheats
+	// that are off from the end of the list.
 	bool truncated = false;
 	size_t S = 0, A = 0;
-	for (;;) {
-		size_t allWords = 0, enabledWords = 0;
-		S = sizeof(chlHeader) + sizeof(chlEntry) * items.size();
-		for (size_t i = 0; i < items.size(); i++) {
-			S += align4(items[i].name.size() + 1) + items[i].codes.size() * 4;
-			allWords += items[i].codes.size();
-			if (items[i].enabled) {
-				enabledWords += items[i].codes.size();
-			}
-		}
-		const size_t maxA = allWords * 4 + 8; // Room for every cheat on at once
-		const size_t avail = (budget > S) ? (budget - S) : 0;
-		A = std::min(maxA, avail) & ~(size_t)3;
-		const size_t need = std::min(maxA, enabledWords * 4 + 8 + 0x100);
-		if (A >= need) {
-			break;
-		}
-
+	size_t noteLimit = 0;
+	bool fits = false;
+	const size_t noteLimits[] = {120, 80, 48, 24};
+	for (size_t i = 0; i < sizeof(noteLimits) / sizeof(noteLimits[0]) && !fits; i++) {
+		noteLimit = noteLimits[i];
+		fits = layout(items, noteLimit, budget, S, A);
+	}
+	while (!fits) {
 		int drop = -1;
 		for (int i = (int)items.size() - 1; i >= 0; i--) {
-			if (!items[i].enabled) {
+			if (!items[i].folder && !items[i].enabled) {
 				drop = i;
 				break;
 			}
@@ -253,11 +329,16 @@ u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selec
 		if (drop < 0) {
 			return 0;
 		}
-		items.erase(items.begin() + drop);
+		const int parent = items[drop].parent;
+		eraseItem(items, (size_t)drop);
+		if (parent >= 0 && !hasChildren(items, (size_t)parent)) {
+			eraseItem(items, (size_t)parent);
+		}
 		truncated = true;
 		if (items.empty()) {
 			return 0;
 		}
+		fits = layout(items, noteLimit, budget, S, A);
 	}
 
 	std::vector<u8> out(A + S, 0);
@@ -286,15 +367,26 @@ u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selec
 	chlEntry* e = (chlEntry*)(cat + sizeof(chlHeader));
 	size_t off = sizeof(chlHeader) + sizeof(chlEntry) * items.size();
 	for (size_t i = 0; i < items.size(); i++) {
-		e[i].nameOff = (u32)off;
+		e[i].nameOff = (u16)off;
 		memcpy(cat + off, items[i].name.c_str(), items[i].name.size());
 		off += align4(items[i].name.size() + 1);
 	}
 	for (size_t i = 0; i < items.size(); i++) {
-		e[i].codeOff = (u32)off;
+		const size_t noteLen = std::min(items[i].note.size(), noteLimit);
+		if (noteLen) {
+			e[i].noteOff = (u16)off;
+			memcpy(cat + off, items[i].note.c_str(), noteLen);
+			off += align4(noteLen + 1);
+		} else {
+			e[i].noteOff = 0;
+		}
+	}
+	for (size_t i = 0; i < items.size(); i++) {
+		e[i].codeOff = (u16)off;
 		e[i].words = (u16)items[i].codes.size();
+		e[i].parent = (items[i].parent >= 0) ? (u16)items[i].parent : (u16)CHL_ROOT;
 		e[i].enabled = items[i].enabled ? 1 : 0;
-		e[i].reserved = 0;
+		e[i].flags = (items[i].folder ? CHL_ENTRY_FOLDER : 0) | (items[i].oneOnly ? CHL_ENTRY_ONE : 0);
 		memcpy(cat + off, items[i].codes.data(), items[i].codes.size() * 4);
 		off += items[i].codes.size() * 4;
 	}
