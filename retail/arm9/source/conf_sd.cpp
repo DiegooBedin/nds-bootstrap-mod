@@ -1954,9 +1954,8 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
 		// TWiLight Menu++ had selected start ON, the rest start OFF. If anything fails, nothing changes.
 		if (!conf->isDSiWare && !conf->b4dsMode) {
 			const bool hadCheats = (conf->cheatSize > 4);
-			// DSi-enhanced games get a smaller ROM cache when cheats are loaded, so for them only
-			// do this when cheats were already selected (the cost is then already paid).
-			if (unitCode == 0 || hadCheats) {
+			// Not for games that run in DSi mode: their card engine has no room for the cheat list
+			if (!(unitCode > 0 && conf->dsiMode > 0)) {
 				const char* usrcheatPath = conf->gameOnFlashcard ? "fat:/_nds/TWiLightMenu/extras/usrcheat.dat" : "sd:/_nds/TWiLightMenu/extras/usrcheat.dat";
 				const char* listPath = conf->gameOnFlashcard ? "fat:/_nds/nds-bootstrap/cheatDataIgm.bin" : "sd:/_nds/nds-bootstrap/cheatDataIgm.bin";
 				const u32 prefix = (u32)conf->wideCheatSize + (u32)conf->apPatchSize;

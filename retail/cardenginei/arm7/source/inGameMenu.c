@@ -27,6 +27,7 @@ extern u32 cheatEngineAddr;
 // Custom build: in-game cheat list (see cheat_list.h)
 #include "cheat_list.h"
 
+#ifndef TWLSDK // The DSi-mode engines have no room left for this
 // Finds the cheat catalog that the loader put in the cheat data area. NULL if there is none.
 static chlHeader* chlFind(void) {
 	if (*(u32*)cheatEngineAddr != 0x3E4) {
@@ -80,6 +81,8 @@ static void chlRebuild(chlHeader* h) {
 	*dst++ = 0xCF000000;
 	*dst = 0;
 }
+
+#endif // !TWLSDK
 
 extern vu32* volatile sharedAddr;
 // extern bool returnToMenu;
@@ -244,6 +247,7 @@ void inGameMenu(void) {
 				case 0x4E414D52: // RMAN
 					restorePreManual();
 					break;
+				#ifndef TWLSDK
 				case 0x534C4843: { // CHLS (custom build: list cheats)
 					// In:  sharedAddr[0] = first row, sharedAddr[1] = ARM9 buffer (32 bytes per row),
 					//      sharedAddr[2] = (folder << 16) | rows wanted (max 24); folder = CHL_ROOT for the top level
@@ -371,6 +375,7 @@ void inGameMenu(void) {
 					sharedAddr[0] = len;
 					break;
 				}
+				#endif // !TWLSDK
 				case 0x524D4152: // RAMR
 					u32* dst = (u32*)((u32)sharedAddr[0]);
 					u32* src = (u32*)((u32)sharedAddr[1]);
