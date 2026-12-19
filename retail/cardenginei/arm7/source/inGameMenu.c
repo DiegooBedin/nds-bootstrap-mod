@@ -28,6 +28,7 @@ extern u32 cheatEngineAddr;
 #include "cheat_list.h"
 
 #ifndef TWLSDK // The DSi-mode engines have no room left for this
+extern void readCheatNote(char* dst, u32 offset, u32 len);
 // Finds the cheat catalog that the loader put in the cheat data area. NULL if there is none.
 static chlHeader* chlFind(void) {
 	if (*(u32*)cheatEngineAddr != 0x3E4) {
@@ -356,8 +357,8 @@ void inGameMenu(void) {
 					break;
 				}
 				case 0x544E4843: { // CHNT (custom build: full name and note of a cheat)
-					// In:  sharedAddr[0] = index, sharedAddr[1] = ARM9 buffer of 320 bytes
-					// Out: buffer = name (max 63 chars) + NUL at offset 0, note (max 254 chars) + NUL at offset 64
+					// In:  sharedAddr[0] = index, sharedAddr[1] = ARM9 buffer of 576 bytes
+					// Out: buffer = name (max 63 chars) + NUL at offset 0, note (max 511 chars) + NUL at offset 64
 					chlHeader* h = chlFind();
 					const u32 idx = sharedAddr[0];
 					char* out = (char*)sharedAddr[1];
@@ -369,14 +370,20 @@ void inGameMenu(void) {
 							out[k] = name[k];
 						}
 						out[k] = 0;
-						u32 len = 0;
-						if (e->noteOff) {
+						out[64] = 0;
+						if (h->flags & CHL_FLAG_NOTES_FILE) {
+							if (e->noteOff != CHL_NOTE_NONE) {
+								readCheatNote(out + 64, (u32)e->noteOff * 4, 512);
+								out[64 + 511] = 0;
+							}
+						} else if (e->noteOff) {
 							const char* note = (const char*)((u32)h + e->noteOff);
-							for (; len < 254 && note[len]; len++) {
+							u32 len = 0;
+							for (; len < 511 && note[len]; len++) {
 								out[64 + len] = note[len];
 							}
+							out[64 + len] = 0;
 						}
-						out[64 + len] = 0;
 					}
 					break;
 				}

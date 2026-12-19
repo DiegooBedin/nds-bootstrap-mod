@@ -29,6 +29,7 @@ struct Item {
 	bool folder;
 	bool oneOnly;
 	int parent; // Index of the folder it is in, -1 if none
+	u32 notePos; // Position of the note in the notes file, in units of 4 bytes (CHL_NOTE_NONE = none)
 };
 
 u32 crc32calc(const u8* p, size_t len) {
@@ -163,6 +164,8 @@ bool parseBlock(const std::vector<u8>& buf, size_t dataSize, bool selectedFlagsO
 			folder.name = cleanText(std::string(base + nameOff, len(nameOff)));
 			if (folder.name.size() > 63) folder.name.resize(63);
 			folder.note = cleanText(std::string(base + noteOff, len(noteOff)));
+			if (folder.note.size() > 511) folder.note.resize(511);
+			folder.notePos = CHL_NOTE_NONE;
 			folder.enabled = false;
 			folder.folder = true;
 			folder.oneOnly = oneOnly;
@@ -193,6 +196,8 @@ bool parseBlock(const std::vector<u8>& buf, size_t dataSize, bool selectedFlagsO
 				item.name = cleanText(std::string(base + nameOff, len(nameOff)));
 				if (item.name.size() > 63) item.name.resize(63);
 				item.note = cleanText(std::string(base + noteOff, len(noteOff)));
+				if (item.note.size() > 511) item.note.resize(511);
+				item.notePos = CHL_NOTE_NONE;
 				item.enabled = selectedFlagsOn && ((w0 & 0xff000000) != 0) && selectValue;
 				item.folder = false;
 				item.oneOnly = false;
@@ -239,12 +244,12 @@ void pruneEmptyFolders(std::vector<Item>& items) {
 }
 
 // Computes the size of the catalog (S) and of the active region (A). True if it all fits in `budget`.
-bool layout(const std::vector<Item>& items, size_t noteLimit, size_t budget, size_t& S, size_t& A) {
+bool layout(const std::vector<Item>& items, size_t noteLimit, bool notesInFile, size_t budget, size_t& S, size_t& A) {
 	size_t allWords = 0, enabledWords = 0;
 	S = sizeof(chlHeader) + sizeof(chlEntry) * items.size();
 	for (size_t i = 0; i < items.size(); i++) {
 		S += align4(items[i].name.size() + 1);
-		const size_t noteLen = std::min(items[i].note.size(), noteLimit);
+		const size_t noteLen = notesInFile ? 0 : std::min(items[i].note.size(), noteLimit);
 		if (noteLen) {
 			S += align4(noteLen + 1);
 		}
@@ -264,7 +269,7 @@ bool layout(const std::vector<Item>& items, size_t noteLimit, size_t budget, siz
 
 } // namespace
 
-u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selectedFlagsOn, const char* outPath, u32 budget) {
+u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selectedFlagsOn, const char* outPath, u32 budget, const char* notesPath) {
 	// Same identification TWiLight Menu++ uses: game code + CRC32 of the first 0x200 bytes of the ROM
 	u8 header[0x200];
 	FILE* rom = fopen(romPath, "rb");
@@ -309,6 +314,32 @@ u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selec
 		return 0;
 	}
 
+	// Notes: if there is a place for a notes file, the full notes go there (the card engine reads them
+	// when needed) and take no room in the cheat area. Otherwise they are squeezed into the area.
+	bool notesInFile = false;
+	if (notesPath) {
+		std::vector<u8> notes;
+		for (size_t i = 0; i < items.size() && notes.size() < 0x3F000; i++) {
+			if (!items[i].note.empty()) {
+				items[i].notePos = (u32)(notes.size() / 4);
+				notes.insert(notes.end(), items[i].note.begin(), items[i].note.end());
+				notes.push_back(0);
+				while (notes.size() % 4) {
+					notes.push_back(0);
+				}
+			}
+		}
+		notes.insert(notes.end(), 0x400, 0); // The card engine always reads 512 bytes
+		FILE* nf = fopen(notesPath, "wb");
+		if (nf) {
+			notesInFile = (fwrite(notes.data(), 1, notes.size(), nf) == notes.size());
+			fclose(nf);
+			if (!notesInFile) {
+				remove(notesPath);
+			}
+		}
+	}
+
 	// Make everything fit in `budget`: first by shortening the notes, then by dropping cheats
 	// that are off from the end of the list.
 	bool truncated = false;
@@ -316,9 +347,12 @@ u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selec
 	size_t noteLimit = 0;
 	bool fits = false;
 	const size_t noteLimits[] = {254, 160, 120, 80, 48, 24};
+	if (notesInFile) {
+		fits = layout(items, 0, true, budget, S, A);
+	}
 	for (size_t i = 0; i < sizeof(noteLimits) / sizeof(noteLimits[0]) && !fits; i++) {
 		noteLimit = noteLimits[i];
-		fits = layout(items, noteLimit, budget, S, A);
+		fits = layout(items, noteLimit, false, budget, S, A);
 	}
 	while (!fits) {
 		int drop = -1;
@@ -340,7 +374,7 @@ u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selec
 		if (items.empty()) {
 			return 0;
 		}
-		fits = layout(items, noteLimit, budget, S, A);
+		fits = layout(items, noteLimit, notesInFile, budget, S, A);
 	}
 
 	std::vector<u8> out(A + S, 0);
@@ -364,7 +398,7 @@ u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selec
 	h->magic1 = CHL_MAGIC1;
 	h->count = (u32)items.size();
 	h->activeCap = (u32)A;
-	h->flags = truncated ? CHL_FLAG_TRUNCATED : 0;
+	h->flags = (truncated ? CHL_FLAG_TRUNCATED : 0) | (notesInFile ? CHL_FLAG_NOTES_FILE : 0);
 
 	chlEntry* e = (chlEntry*)(cat + sizeof(chlHeader));
 	size_t off = sizeof(chlHeader) + sizeof(chlEntry) * items.size();
@@ -374,6 +408,10 @@ u32 buildCheatListFile(const char* romPath, const char* usrcheatPath, bool selec
 		off += align4(items[i].name.size() + 1);
 	}
 	for (size_t i = 0; i < items.size(); i++) {
+		if (notesInFile) {
+			e[i].noteOff = (items[i].notePos < CHL_NOTE_NONE) ? (u16)items[i].notePos : (u16)CHL_NOTE_NONE;
+			continue;
+		}
 		const size_t noteLen = std::min(items[i].note.size(), noteLimit);
 		if (noteLen) {
 			e[i].noteOff = (u16)off;

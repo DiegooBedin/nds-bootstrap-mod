@@ -1084,6 +1084,13 @@ void readManual(int line) {
 	}
 }
 
+#ifndef TWLSDK
+// Custom build: reads cheat descriptions from the file in the "manual" slot (see cheat_list.h)
+void readCheatNote(char* dst, u32 offset, u32 len) {
+	fileRead(dst, &manualFile, offset, len);
+}
+#endif
+
 void restorePreManual(void) {
 #ifdef TWLSDK
 	//bool doBak = ((valueBits & gameOnFlashcard) && (valueBits & b_dsiSD));

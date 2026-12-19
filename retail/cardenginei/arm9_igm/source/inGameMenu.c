@@ -483,8 +483,8 @@ typedef struct {
 } CheatRow;
 
 static CheatRow cheatPage[CHEATS_VISIBLE] __attribute__((aligned(32)));
-// Full name (63 chars + NUL) followed by the note (254 chars + NUL), as 'CHNT' returns them
-static char cheatInfo[320] __attribute__((aligned(32)));
+// Full name (63 chars + NUL) followed by the note (511 chars + NUL), as 'CHNT' returns them
+static char cheatInfo[576] __attribute__((aligned(32)));
 #define cheatName (cheatInfo)
 #define cheatNote (cheatInfo + 64)
 

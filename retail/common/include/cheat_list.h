@@ -20,6 +20,9 @@
 #define CHL_MAGIC1 0x3254534E // 'NST2'
 
 #define CHL_FLAG_TRUNCATED 1  // Not every cheat of the game fit in the cheat area
+#define CHL_FLAG_NOTES_FILE 2 // The notes are in a file (the card engine's "manual" file), chlEntry.noteOff is
+                              // the position in that file in units of 4 bytes, CHL_NOTE_NONE = no note
+#define CHL_NOTE_NONE 0xFFFF
 
 #define CHL_ROOT 0xFFFF       // chlEntry.parent of entries that are not inside a folder
 
@@ -36,7 +39,7 @@ typedef struct {
 
 typedef struct {
 	u16 nameOff;   // Offset of the NUL-terminated name, from the start of chlHeader
-	u16 noteOff;   // Offset of the NUL-terminated note (description), 0 = no note
+	u16 noteOff;   // Offset of the NUL-terminated note (description), 0 = no note (see CHL_FLAG_NOTES_FILE)
 	u16 codeOff;   // Offset of the code words, from the start of chlHeader
 	u16 words;     // Number of 32-bit code words (0 for folders)
 	u16 parent;    // Index of the folder this entry is in, CHL_ROOT if none

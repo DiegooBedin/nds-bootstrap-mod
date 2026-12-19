@@ -1960,10 +1960,24 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
 				const char* listPath = conf->gameOnFlashcard ? "fat:/_nds/nds-bootstrap/cheatDataIgm.bin" : "sd:/_nds/nds-bootstrap/cheatDataIgm.bin";
 				const u32 prefix = (u32)conf->wideCheatSize + (u32)conf->apPatchSize;
 				const u32 budget = (prefix < 0x3000) ? (0x3800 - prefix) : 0x800;
-				const u32 listSize = buildCheatListFile(conf->ndsPath, usrcheatPath, hadCheats, listPath, budget);
+				// Full descriptions go in a file that the card engine reads on demand, through the slot of
+				// the in-game "manual". Only when this game has no manual of its own.
+				const char* notesPath = "sd:/_nds/nds-bootstrap/cheatNotesIgm.bin";
+				bool useNotesFile = !conf->gameOnFlashcard && !conf->bootstrapOnFlashcard;
+				if (useNotesFile) {
+					FILE* ownManual = fopen(conf->manualPath, "r");
+					if (ownManual) {
+						fclose(ownManual);
+						useNotesFile = false;
+					}
+				}
+				const u32 listSize = buildCheatListFile(conf->ndsPath, usrcheatPath, hadCheats, listPath, budget, useNotesFile ? notesPath : NULL);
 				if (listSize > 4) {
 					cheatFilePath = listPath;
 					conf->cheatSize = listSize;
+					if (useNotesFile) {
+						conf->manualPath = strdup(notesPath);
+					}
 				}
 			}
 		}
